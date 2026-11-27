@@ -4,14 +4,23 @@
     leader_ns: "panda"
     follower_ns: "ur20"
     damping:
-      enabled: True
+      enabled: False
       value: 100.0
       force_threshold: 20.0
     wrench_passthrough: 
-      enabled: True
+      enabled: False
       filter_alpha: 0.1
       force_scale: 0.5
       torque_scale: 0.5
     mimicing: 
       enabled: True
       scale: 1.0
+    # UR20 robot-manager admittance settings, applied on startup.
+    # Axis order: [Fx, Fy, Fz, Tx, Ty, Tz], in the moving tool0 frame.
+    admittance:
+      target_wrench: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]  # N, Nm
+      selection_vector: [false, false, true, false, false, false]
+      mass: [1.0, 1.0, 1.0, 0.5, 0.5, 0.5]  # kg, kg*m^2
+      damping: [300.0, 300.0, 1000.0, 2.0, 2.0, 2.0]  # N*s/m, Nm*s/rad
+      stiffness: [100.0, 100.0, 100.0, 20.0, 20.0, 20.0]  # N/m, Nm/rad
+      max_velocity: [0.4, 0.4, 0.4, 0.5, 0.5, 0.5]  # m/s, rad/s; 0 means unlimited

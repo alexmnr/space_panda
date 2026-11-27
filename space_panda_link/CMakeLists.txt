@@ -11,7 +11,8 @@ set(DEPENDENCIES
   ament_cmake
   rclcpp
   geometry_msgs
-  moveit_msgs
+  robot_manager_interfaces
+  std_srvs
   tf2_geometry_msgs
   tf2_eigen
   tf2
@@ -54,5 +55,10 @@ install(
   DIRECTORY include/
   DESTINATION include
 )
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_pytest REQUIRED)
+  ament_add_pytest_test(admittance_link test/test_admittance_link.py TIMEOUT 90)
+endif()
 
 ament_package()

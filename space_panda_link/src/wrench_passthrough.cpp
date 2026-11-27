@@ -31,7 +31,7 @@ namespace space_panda_link
       std::lock_guard<std::mutex> lock(data_mutex_);
       input_wrench_offset_ = get_zero_wrench();
     }
-    while (rclcpp::ok()) {
+    while (rclcpp::ok() && !shutting_down_) {
       // get current wrench
       Wrench temp_wrench;
       {

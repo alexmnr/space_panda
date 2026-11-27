@@ -8,7 +8,10 @@
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <geometry_msgs/msg/twist_stamped.hpp>
 #include <geometry_msgs/msg/transform.hpp>
-#include <moveit_msgs/srv/servo_command_type.hpp>
+#include <robot_manager_interfaces/msg/pose_servo.hpp>
+#include <robot_manager_interfaces/srv/start_admittance_pose_servo.hpp>
+#include <std_srvs/srv/trigger.hpp>
+#include <atomic>
 #include <mutex>
 #include <tf2_eigen/tf2_eigen.hpp>
 #include <tf2_ros/transform_broadcaster.h>
@@ -30,7 +33,9 @@ namespace space_panda_link
       using PoseStamped = geometry_msgs::msg::PoseStamped;
       using TwistStamped = geometry_msgs::msg::TwistStamped;
       using Transform = geometry_msgs::msg::Transform;
-      using ServoCommandType = moveit_msgs::srv::ServoCommandType;
+      using PoseServo = robot_manager_interfaces::msg::PoseServo;
+      using StartAdmittancePoseServo = robot_manager_interfaces::srv::StartAdmittancePoseServo;
+      using Trigger = std_srvs::srv::Trigger;
       void setup();
       void shutdown();
       SpacePandaLink();
@@ -57,16 +62,20 @@ namespace space_panda_link
       // Mimicing parameters
       bool mimicing_enabled_;
       double mimicing_scale_;
+      StartAdmittancePoseServo::Request admittance_config_;
 
       // Setup
       rclcpp::CallbackGroup::SharedPtr interface_callback_group_;
       rclcpp::CallbackGroup::SharedPtr loop_callback_group_;
       void setup_parameters();
+      void setup_admittance_parameters();
       void setup_ros_interfaces();
 
       // State
       std::mutex data_mutex_;
-      bool ready_;
+      bool ready_ = false;
+      std::recursive_mutex control_mutex_;
+      std::atomic<bool> shutting_down_{false};
 
       // Main Loop
       rclcpp::TimerBase::SharedPtr timer_;
@@ -82,13 +91,16 @@ namespace space_panda_link
       Wrench input_wrench_offset_;
 
       // Mimicing
-      rclcpp::Publisher<PoseStamped>::SharedPtr follower_pose_publisher_;
-      rclcpp::Publisher<TwistStamped>::SharedPtr follower_twist_publisher_;
-      rclcpp::Client<ServoCommandType>::SharedPtr follower_servo_client_;
-      void set_reference();
+      rclcpp::Publisher<PoseServo>::SharedPtr follower_pose_publisher_;
+      rclcpp::Client<StartAdmittancePoseServo>::SharedPtr follower_admittance_start_client_;
+      rclcpp::Client<Trigger>::SharedPtr follower_admittance_stop_client_;
+      bool follower_admittance_active_ = false;
+      std::shared_future<void> admittance_start_completion_;
+      bool set_reference();
       Transform leader_reference_;
       Transform follower_reference_;
-      void set_servo_command_type(int8_t command_type);
+      bool start_follower_admittance();
+      bool stop_follower_admittance();
 
       // Damping
       rclcpp::Time current_tf_time_;

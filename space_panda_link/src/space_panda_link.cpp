@@ -10,19 +10,26 @@ namespace space_panda_link
     // --- Initialize Services, Publishers and Subscribers
     setup_ros_interfaces();
 
-    // --- Control Loop (500Hz)
+    // --- Control Loop (1000Hz)
     loop_callback_group_ = create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive);
     timer_ = this->create_wall_timer(
         std::chrono::milliseconds(1), std::bind(&SpacePandaLink::loop_callback, this) ,
         loop_callback_group_
         );
 
+    // TF interfaces declare parameters during construction; react only once ready.
+    param_callback = this->add_on_set_parameters_callback(
+        std::bind(&SpacePandaLink::on_parameter_change, this, std::placeholders::_1));
+
     RCLCPP_INFO(this->get_logger(), "Starting Space Panda Link.");
   }
 
   // --- Setup
   void SpacePandaLink::setup() {
+    std::lock_guard<std::recursive_mutex> lock(control_mutex_);
     ready_ = false;
+    // Admittance keeps running without streamed targets: explicitly release it.
+    if (!stop_follower_admittance() || shutting_down_) {return;}
     if (enabled_) {
       if (wrench_passthrough_enabled_) {
         // Calibrating wrench data
@@ -30,20 +37,19 @@ namespace space_panda_link
         RCLCPP_INFO(this->get_logger(), "Starting wrench passthrough!");
       }
       if (mimicing_enabled_) {
-        // Enable Pose Servo
-        set_servo_command_type(moveit_msgs::srv::ServoCommandType::Request::POSE);
-        // Setting Reference
-        set_reference();
+        if (!set_reference() || !start_follower_admittance()) {return;}
       }
+      if (shutting_down_) {return;}
       ready_ = true;
       RCLCPP_INFO(this->get_logger(), "Ready!");
     } else {
-      ready_ = false;
+      publish_zero_wrench();
     }
   }
 
   // --- Main Mimicing Loop
   void SpacePandaLink::loop_callback() {
+    std::lock_guard<std::recursive_mutex> lock(control_mutex_);
     if (ready_) {
       Wrench command_wrench = get_zero_wrench();
       // Mimicing
@@ -52,11 +58,10 @@ namespace space_panda_link
         auto target_tf_opt = get_current_tf("leader_reference", leader_tf_prefix_+"ft_frame");
         if (!target_tf_opt.has_value()) {return;}
         Transform target_tf = target_tf_opt.value();
-        // Create Pose Stamped Message
-        PoseStamped msg = PoseStamped();
-        msg.header.frame_id = "follower_reference";
-        msg.header.stamp = this->get_clock()->now();
-        msg.pose = create_scaled_pose(target_tf, mimicing_scale_);
+        PoseServo msg;
+        msg.frame_id = "follower_reference";
+        msg.target_id = follower_tf_prefix_ + "tool0";
+        msg.target_pose = create_scaled_pose(target_tf, mimicing_scale_);
         // Publish Pose
         follower_pose_publisher_->publish(msg);
       }
@@ -116,8 +121,11 @@ namespace space_panda_link
 
   // --- Shutdown
   void SpacePandaLink::shutdown() {
+    shutting_down_ = true;
+    std::lock_guard<std::recursive_mutex> lock(control_mutex_);
     // Stop loop
     ready_ = false;
+    stop_follower_admittance();
     // Publish Zero Wrench
     publish_zero_wrench();
     RCLCPP_INFO(this->get_logger(), "Successfully shut down!");
@@ -130,6 +138,12 @@ int main(int argc, char** argv) {
   auto node = std::make_shared<space_panda_link::SpacePandaLink>();
   rclcpp::executors::MultiThreadedExecutor executor;
   executor.add_node(node);
+  // Stop admittance while ROS communication and the executor are still available.
+  auto context = node->get_node_base_interface()->get_context();
+  auto shutdown_handle = context->add_pre_shutdown_callback(
+      [weak_node = std::weak_ptr<space_panda_link::SpacePandaLink>(node)]() {
+        if (auto link = weak_node.lock()) {link->shutdown();}
+      });
   std::thread ros_thread([&executor]() {
       executor.spin();
       });
@@ -144,7 +158,7 @@ int main(int argc, char** argv) {
 
   // Starting Shutting down
   RCLCPP_INFO(node->get_logger(), "Ctrl-C detected! Shutting down...");
-  node->shutdown();
+  context->remove_pre_shutdown_callback(shutdown_handle);
 
   // Final Shutdown Sequence
   executor.cancel(); 

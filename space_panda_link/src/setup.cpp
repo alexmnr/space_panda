@@ -1,4 +1,7 @@
 #include "space_panda_link/space_panda_link.hpp"
+#include <algorithm>
+#include <cmath>
+#include <stdexcept>
 
 namespace space_panda_link
 {
@@ -45,11 +48,47 @@ namespace space_panda_link
     mimicing_enabled_ = this->get_parameter("mimicing.enabled").as_bool();
     this->declare_parameter("mimicing.scale", 1.0);
     mimicing_scale_ = this->get_parameter("mimicing.scale").as_double();
+    setup_admittance_parameters();
 
-    // Parameter Change Callback
-    param_callback = this->add_on_set_parameters_callback(
-            std::bind(&SpacePandaLink::on_parameter_change, this, std::placeholders::_1)
-        );
+  }
+
+  void SpacePandaLink::setup_admittance_parameters() {
+    rcl_interfaces::msg::ParameterDescriptor descriptor;
+    descriptor.read_only = true;
+    descriptor.description = "Six admittance axes [Fx, Fy, Fz, Tx, Ty, Tz]; restart to change.";
+    auto read_array = [this, &descriptor](const std::string &name,
+        const std::vector<double> &defaults, auto &destination, bool positive = false) {
+      const auto values = this->declare_parameter<std::vector<double>>(
+          "admittance." + name, defaults, descriptor);
+      if (values.size() != 6) {
+        throw std::invalid_argument("admittance." + name + " must contain exactly six values");
+      }
+      for (double value : values) {
+        if (!std::isfinite(value) || (name != "target_wrench" &&
+            (positive ? value <= 0.0 : value < 0.0))) {
+          throw std::invalid_argument("Invalid value in admittance." + name);
+        }
+      }
+      std::copy(values.begin(), values.end(), destination.begin());
+    };
+    std::array<double, 6> wrench;
+    read_array("target_wrench", {0.0, 0.0, 0.0, 0.0, 0.0, 0.0}, wrench);
+    admittance_config_.target_wrench.force.x = wrench[0];
+    admittance_config_.target_wrench.force.y = wrench[1];
+    admittance_config_.target_wrench.force.z = wrench[2];
+    admittance_config_.target_wrench.torque.x = wrench[3];
+    admittance_config_.target_wrench.torque.y = wrench[4];
+    admittance_config_.target_wrench.torque.z = wrench[5];
+    const auto selection = this->declare_parameter<std::vector<bool>>(
+        "admittance.selection_vector", {true, true, true, false, false, false}, descriptor);
+    if (selection.size() != 6) {
+      throw std::invalid_argument("admittance.selection_vector must contain exactly six values");
+    }
+    std::copy(selection.begin(), selection.end(), admittance_config_.selection_vector.begin());
+    read_array("mass", {40.0, 40.0, 40.0, 0.5, 0.5, 0.5}, admittance_config_.mass, true);
+    read_array("damping", {300.0, 300.0, 300.0, 2.0, 2.0, 2.0}, admittance_config_.damping);
+    read_array("stiffness", {200.0, 200.0, 200.0, 20.0, 20.0, 20.0}, admittance_config_.stiffness);
+    read_array("max_velocity", {0.1, 0.1, 0.1, 0.5, 0.5, 0.5}, admittance_config_.max_velocity);
   }
 
   // --- Setup: Setup ROS Interfaces 
@@ -72,15 +111,20 @@ namespace space_panda_link
     leader_wrench_publisher_ = this->create_publisher<WrenchStamped>(
         leader_ns_ + "/space_panda_controller/command_wrench", 10
         );
-    // Follower Servo Client
-    follower_servo_client_ = this->create_client<ServoCommandType>(
-        follower_ns_ + "/servo_node/switch_command_type",
+    // Follower robot-manager admittance services
+    follower_admittance_start_client_ = this->create_client<StartAdmittancePoseServo>(
+        follower_ns_ + "/start_admittance_pose_servo",
         services_qos,
         interface_callback_group_
         );
-    // Leader Pose Publisher
-    follower_pose_publisher_ = this->create_publisher<PoseStamped>(
-        follower_ns_ + "/servo_node/pose_target_cmds", 10
+    follower_admittance_stop_client_ = this->create_client<Trigger>(
+        follower_ns_ + "/stop_admittance_pose_servo",
+        services_qos,
+        interface_callback_group_
+        );
+    // Follower desired pose publisher
+    follower_pose_publisher_ = this->create_publisher<PoseServo>(
+        follower_ns_ + "/admittance_pose_servo", 10
         );
     // TF
     tf_static_broadcaster_ = std::make_shared<tf2_ros::StaticTransformBroadcaster>(this);
@@ -91,6 +135,7 @@ namespace space_panda_link
 
   // --- Setup: On Parameter Change Callback
   rcl_interfaces::msg::SetParametersResult SpacePandaLink::on_parameter_change(const std::vector<rclcpp::Parameter> &parameters) {
+    std::lock_guard<std::recursive_mutex> lock(control_mutex_);
     rcl_interfaces::msg::SetParametersResult result;
     result.successful = true;
     result.reason = "success";
@@ -127,13 +172,13 @@ namespace space_panda_link
         wrench_filter_alpha_ = param.as_double();
         RCLCPP_INFO(this->get_logger(), "Updated Parameter: wrench_passthrough.filter_alpha -> %.2f", wrench_filter_alpha_);
       } 
-      if (name == "wrench_passthrough.force.scale") {
+      if (name == "wrench_passthrough.force_scale") {
         wrench_force_scale_ = param.as_double();
-        RCLCPP_INFO(this->get_logger(), "Updated Parameter: wrench_passthrough.force.scale -> %.2f", wrench_force_scale_);
+        RCLCPP_INFO(this->get_logger(), "Updated Parameter: wrench_passthrough.force_scale -> %.2f", wrench_force_scale_);
       } 
-      if (name == "wrench_passthrough.torque.scale") {
+      if (name == "wrench_passthrough.torque_scale") {
         wrench_torque_scale_ = param.as_double();
-        RCLCPP_INFO(this->get_logger(), "Updated Parameter: wrench_passthrough.torque.scale -> %.2f", wrench_torque_scale_);
+        RCLCPP_INFO(this->get_logger(), "Updated Parameter: wrench_passthrough.torque_scale -> %.2f", wrench_torque_scale_);
       } 
       // Mimicing changes
       if (name == "mimicing.enabled") {
@@ -145,8 +190,8 @@ namespace space_panda_link
         mimicing_scale_ = param.as_double();
         RCLCPP_INFO(this->get_logger(), "Updated Parameter: mimicing.scale -> %.2f", mimicing_scale_);
       }
-      setup();
     }
+    setup();
 
     return result;
   }
